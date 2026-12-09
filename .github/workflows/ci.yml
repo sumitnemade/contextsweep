@@ -111,7 +111,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        # 3.9 dropped from GHA ubuntu-latest (26.04); package requires >=3.10.
+        python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -182,11 +183,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Semgrep scan
         run: |
+          # HTTPSConnection warning targets pre-3.4.3 default-verify gaps;
+          # we require Python >=3.10 where cert verification is on by default.
           semgrep scan \
             --config p/python \
             --config p/security-audit \
             --config p/owasp-top-ten \
             --config .semgrep.yml \
+            --exclude-rule python.lang.security.audit.httpsconnection-detected.httpsconnection-detected \
             --error \
             --metrics=off \
             contextsweep tests

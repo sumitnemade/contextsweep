@@ -7,7 +7,7 @@ name = "contextsweep"
 version = "0.7.0"
 description = "Automatic LLM context-window manager: hybrid relevance scoring, archive+pointer eviction, Claude-native integration, SQLite persistence."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "ContextSweep contributors" }]
@@ -29,7 +29,6 @@ classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -102,7 +101,7 @@ exclude_lines = [
 ]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 100
 src = ["contextsweep", "tests"]
 
@@ -136,7 +135,6 @@ ignore = []
 "tests/**" = ["S108", "S110", "S324"]
 
 [tool.mypy]
-# Checker target; runtime still supports 3.9+ (see requires-python).
 python_version = "3.10"
 files = ["contextsweep"]
 ignore_missing_imports = true

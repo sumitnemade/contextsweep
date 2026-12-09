@@ -316,5 +316,5 @@ pip install "contextsweep[anthropic]"   # + Anthropic SDK for chat()/exact-count
 > CLIs `contextsweep` / `contextsweep-proxy` / `contextsweep-mcp`, env vars
 > `CS_*`, archive ids `cs_…`.
 
-Python ≥ 3.9. MIT licensed. Built for people whose agents read more than they
+Python ≥ 3.10. MIT licensed. Built for people whose agents read more than they
 should — **star ⭐ if it swept your tokens too.**

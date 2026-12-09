@@ -4,7 +4,7 @@ Current state: the package is **PyPI-ready for 0.7.0** — MIT `LICENSE`,
 `pyproject.toml` metadata + classifiers, three console CLIs, `.gitignore`,
 `scripts/check_release.sh` (build + twine + fresh-venv smoke), and
 `scripts/publish.sh` for token upload. CI (`.github/workflows/ci.yml`)
-builds, checks metadata, tests on Python 3.9–3.12, and publishes tagged
+builds, checks metadata, tests on Python 3.10–3.13, and publishes tagged
 releases via PyPI trusted publishing once the GitHub repo + `pypi`
 environment are wired.
 
@@ -28,7 +28,7 @@ CI (`.github/workflows/ci.yml`) is the release path:
    ```
    Tag push runs every gate, then ships:
 
-   Quality → Lint (ruff) → Types (mypy) → Tests (3.9–3.13) → Coverage (≥70%) →
+   Quality → Lint (ruff) → Types (mypy) → Tests (3.10–3.13) → Coverage (≥70%) →
    Security (bandit + pip-audit) → Semgrep → Build/twine → Install smoke →
    **Publish to PyPI** → **GitHub Release** (wheel + sdist + changelog notes).
 

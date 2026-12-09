@@ -370,7 +370,9 @@ class GenericUpstream:
         if not host:
             raise ValueError("CS_UPSTREAM must include a hostname")
         if u.scheme == "https":
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            # stdlib HTTPSConnection verifies certs by default on Python >=3.4.3
+            # (we require >=3.10). nosemgrep: pre-3.4.3 advisory noise.
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
                 host, u.port or 443, timeout=self.cfg.request_timeout)
         else:
             conn = http.client.HTTPConnection(
