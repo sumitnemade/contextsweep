@@ -220,9 +220,11 @@ jobs:
           python -m build
 
       - name: Twine metadata check
-        run: twine check dist/*
+        run: twine check dist/*.whl dist/*.tar.gz
 
       - name: Generate SBOM (CycloneDX, zero-dep by design)
+        # Lives in dist/ for the GitHub Release asset; publish job strips it
+        # before uploading to PyPI (which only accepts wheels/sdists).
         run: python scripts/make_sbom.py
 
       - name: Assert wheel contents
@@ -319,6 +321,13 @@ jobs:
           test -f "dist/contextsweep-${TAG}.tar.gz"
           test -f "dist/contextsweep-${TAG}-py3-none-any.whl"
           echo "Publishing contextsweep ${TAG}"
+
+      - name: Keep only PyPI packages in dist/
+        # gh-action-pypi-publish uploads every file in packages-dir; SBOM is
+        # for the GitHub Release only and must not go to PyPI.
+        run: |
+          find dist -type f ! \( -name '*.whl' -o -name '*.tar.gz' \) -print -delete
+          ls -la dist/
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
