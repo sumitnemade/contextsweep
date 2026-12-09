@@ -1,4 +1,4 @@
-include LICENSE README.md CHANGELOG.md DISTRIBUTION.md PROXY.md CLAUDE_CODE.md COMPAT.md LIVE_CLAUDE.md LIVE_PASS.md
+include LICENSE README.md README.pypi.md CHANGELOG.md DISTRIBUTION.md PROXY.md CLAUDE_CODE.md COMPAT.md LIVE_CLAUDE.md LIVE_PASS.md
 include pyproject.toml .semgrep.yml
 recursive-include contextsweep/backends *.mjs
 recursive-include contextsweep py.typed

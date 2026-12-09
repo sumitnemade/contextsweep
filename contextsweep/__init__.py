@@ -21,7 +21,7 @@ from .summarize import extractive_summary
 from .tokens import AnthropicCounter, HeuristicCounter
 from .types import Item, ManagedContext, PassReport, Policy, Score
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 __all__ = [
     "Archive",

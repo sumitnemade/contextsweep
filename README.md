@@ -26,9 +26,6 @@ pip install contextsweep
 
 ---
 
-> ⭐ **If ContextSweep saved you tokens, star the repo and share it with one
-> agent-builder you know.** It's three env vars to wire up — see below.
-
 ## Why: your agent's window is full of dead weight
 
 Every tool call parks output in the context. A long `pytest` log gets swept
@@ -244,20 +241,6 @@ you set a base URL (codex, opencode, aider, your own SDK code).
 **What does it cost to run?** Nothing — stdlib only, no API keys of its own,
 no cloud service. The archive is one SQLite file.
 
-## Spread it (press kit in one block)
-
-- **One-liner for posts/press**: *"ContextSweep is an open-source garbage
-  collector for LLM context windows: it proves which tool output is dead,
-  sweeps it into a local SQLite archive, and gives the agent one-command
-  recall — 39% fewer context tokens measured on real claude-code sessions,
-  with nothing ever lost."*
-- **Show HN title**: `Show HN: ContextSweep — a GC for LLM context windows (39% fewer tokens, measured)`
-- **Copy-paste tweet**: `Your agent's context is full of dead tool output — old pytest runs, superseded reads. ContextSweep swept 39% of tokens (6.3M→3.9M) from real claude-code sessions and the agent lost nothing: stubs + SQLite recall. pip install contextsweep 🧹`
-- **Subreddits**: r/LocalLLaMA, r/ClaudeAI, r/LLMDevs — lead with the LIVE_CLAUDE numbers.
-- Found a bug or swept something you needed? Open an issue — the curation
-  reasons (`superseded`/`duplicate`/`stale`/`budget`) make bad sweeps
-  reproducible.
-
 ## Docs & deep dives
 
 | doc | what's inside |
@@ -316,5 +299,5 @@ pip install "contextsweep[anthropic]"   # + Anthropic SDK for chat()/exact-count
 > CLIs `contextsweep` / `contextsweep-proxy` / `contextsweep-mcp`, env vars
 > `CS_*`, archive ids `cs_…`.
 
-Python ≥ 3.10. MIT licensed. Built for people whose agents read more than they
-should — **star ⭐ if it swept your tokens too.**
+Python ≥ 3.10. MIT licensed. Issues and PRs:
+https://github.com/sumitnemade/contextsweep/issues

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 — PyPI presentation and packaging polish
+
+- Dedicated `README.pypi.md` as the PyPI long description (no press kit /
+  star-begging); GitHub keeps the full `README.md`.
+- Author / maintainer metadata: Sumit Nemade `<nemadesumit@gmail.com>`.
+- Clearer project summary line; added Release notes project URL.
+- Requires Python ≥ 3.10 (already enforced in 0.7.0 CI on Ubuntu 26.04).
+
 ## 0.7.0 — universal LLM/agent compatibility
 
 - New client protocols on the proxy: **Gemini** (`:generateContent`,

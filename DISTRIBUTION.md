@@ -1,12 +1,11 @@
 # DISTRIBUTION.md — getting contextsweep to a wider audience
 
-Current state: the package is **PyPI-ready for 0.7.0** — MIT `LICENSE`,
-`pyproject.toml` metadata + classifiers, three console CLIs, `.gitignore`,
-`scripts/check_release.sh` (build + twine + fresh-venv smoke), and
-`scripts/publish.sh` for token upload. CI (`.github/workflows/ci.yml`)
-builds, checks metadata, tests on Python 3.10–3.13, and publishes tagged
-releases via PyPI trusted publishing once the GitHub repo + `pypi`
-environment are wired.
+Current state: **0.7.1 on PyPI packaging path** — MIT `LICENSE`, clean
+`README.pypi.md` long description, author/maintainer metadata, classifiers,
+three console CLIs, `.gitignore`, `scripts/check_release.sh`, and
+`scripts/publish.sh`. CI (`.github/workflows/ci.yml`) builds, checks
+metadata, tests on Python 3.10–3.13, and publishes tagged releases via
+PyPI trusted publishing.
 
 Ordered by audience-per-effort:
 
@@ -14,23 +13,46 @@ Ordered by audience-per-effort:
 
 CI (`.github/workflows/ci.yml`) is the release path:
 
-1. **One-time PyPI trusted publisher** (OIDC, no tokens in GitHub):
-   - https://pypi.org/manage/account/publishing/ → Add a new pending publisher
-   - Owner: `sumitnemade` · Repo: `contextsweep` · Workflow: `ci.yml`
-   - Environment name: `pypi` (must match the job `environment:`)
+1. **One-time PyPI trusted publisher** (OIDC, no tokens in GitHub).
+   Because `contextsweep` is not on PyPI yet, use a **pending publisher**:
+   - Open https://pypi.org/manage/account/publishing/
+   - **Add a new pending publisher** (not “add publisher” on an existing project)
+   - Fill **exactly** (claims from a failed run must match these):
+
+     | Field | Value |
+     |---|---|
+     | PyPI project name | `contextsweep` |
+     | Owner | `sumitnemade` |
+     | Repository name | `contextsweep` |
+     | Workflow name | `ci.yml` ← filename only, **not** `.github/workflows/ci.yml` |
+     | Environment name | `pypi` |
+
+   - Save. First successful tag publish creates the project.
 2. **One-time GitHub**: repo → Settings → Environments → create `pypi`
-   (optional protection rules; no secrets required for Trusted Publishing).
-3. **Every release**:
+   (name must be exactly `pypi`; no secrets required for Trusted Publishing).
+3. **Every release** (after the pending publisher exists):
    ```bash
    # version already bumped in pyproject.toml + __init__.py + CHANGELOG.md
-   git tag v0.7.0
-   git push origin v0.7.0
+   git tag v0.7.1
+   git push origin v0.7.1
    ```
+   Or re-run the failed **Publish PyPI** job on the tag once the publisher is saved.
+
    Tag push runs every gate, then ships:
 
    Quality → Lint (ruff) → Types (mypy) → Tests (3.10–3.13) → Coverage (≥70%) →
    Security (bandit + pip-audit) → Semgrep → Build/twine → Install smoke →
    **Publish to PyPI** → **GitHub Release** (wheel + sdist + changelog notes).
+
+### Trusted publishing troubleshooting
+
+`invalid-publisher` / “no corresponding publisher” means PyPI has no row that
+matches the GitHub OIDC claims. Typical mismatches:
+
+- Workflow entered as `.github/workflows/ci.yml` instead of `ci.yml`
+- Environment blank or not `pypi`
+- Publisher added under the wrong account / wrong project name
+- Pending publisher never created (required for first upload of a new name)
 
 Manual token upload remains available for emergencies:
 

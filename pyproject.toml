@@ -4,13 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "contextsweep"
-version = "0.7.0"
-description = "Automatic LLM context-window manager: hybrid relevance scoring, archive+pointer eviction, Claude-native integration, SQLite persistence."
-readme = "README.md"
+version = "0.7.1"
+description = "Garbage collector for LLM agent context windows: archive dead tool output to SQLite and recall on demand."
+readme = { file = "README.pypi.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "ContextSweep contributors" }]
+authors = [
+    { name = "Sumit Nemade", email = "nemadesumit@gmail.com" },
+]
+maintainers = [
+    { name = "Sumit Nemade", email = "nemadesumit@gmail.com" },
+]
 keywords = [
     "llm",
     "context-window",
@@ -58,6 +63,7 @@ Repository = "https://github.com/sumitnemade/contextsweep"
 Issues = "https://github.com/sumitnemade/contextsweep/issues"
 Changelog = "https://github.com/sumitnemade/contextsweep/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/sumitnemade/contextsweep#readme"
+"Release notes" = "https://github.com/sumitnemade/contextsweep/releases"
 
 [project.scripts]
 contextsweep = "contextsweep.cli:main"
