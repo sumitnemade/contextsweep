@@ -1,0 +1,20 @@
+include LICENSE README.md CHANGELOG.md DISTRIBUTION.md PROXY.md CLAUDE_CODE.md COMPAT.md LIVE_CLAUDE.md LIVE_PASS.md
+include pyproject.toml .semgrep.yml
+recursive-include contextsweep/backends *.mjs
+recursive-include contextsweep py.typed
+recursive-include tests *.py
+recursive-include examples *
+recursive-include scripts *
+prune dist
+prune build
+prune .pytest_cache
+prune .mypy_cache
+prune .ruff_cache
+prune .deepeval
+prune .claude
+prune .cursor
+exclude *.json
+exclude *.db
+exclude *.db-*
+exclude *.jsonl
+global-exclude *.pyc __pycache__ *.pyo .DS_Store

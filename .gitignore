@@ -1,0 +1,56 @@
+# Build / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+.env/
+.env.*
+
+# Test / type / coverage / linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+.deepeval/
+
+# Local ContextSweep archives & logs
+*.db
+*.db-*
+*.db-journal
+*.db-wal
+*.db-shm
+contextsweep.db
+cs.db
+*.jsonl
+
+# Live-pass scratch (never ship)
+live/
+live-claude/
+live-pass/
+*_transcript.json
+
+# Editor / OS / local agent stores
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+graphify-out/
+.claude/
+.cursor/

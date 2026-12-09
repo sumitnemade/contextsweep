@@ -1,0 +1,31 @@
+# Project Semgrep ruleset — CI also runs Semgrep registry packs.
+rules:
+  - id: contextsweep-no-eval
+    languages: [python]
+    severity: ERROR
+    message: Avoid eval/exec in ContextSweep request paths.
+    patterns:
+      - pattern-either:
+          - pattern: eval(...)
+          - pattern: exec(...)
+    paths:
+      include:
+        - contextsweep/
+
+  - id: contextsweep-no-pickle-loads
+    languages: [python]
+    severity: ERROR
+    message: Do not unpickle untrusted data in the proxy/MCP surface.
+    pattern: pickle.loads(...)
+    paths:
+      include:
+        - contextsweep/
+
+  - id: contextsweep-subprocess-shell-true
+    languages: [python]
+    severity: WARNING
+    message: Prefer shell=False for subprocess calls.
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+    paths:
+      include:
+        - contextsweep/
