@@ -48,15 +48,19 @@ Run:  ``contextsweep-proxy --port 8787`` (env config, see PROXY.md).
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.client
 import json
 import os
 import re
 import shutil
+import signal
+import ssl
 import subprocess
 import threading
 import time
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -72,7 +76,7 @@ from .anthropic_bridge import (
     openai_to_anthropic,
     parse_sse_line,
 )
-from .archive import Archive
+from .archive import Archive, request_id_var
 from .blocks import message_text
 from .gemini_bridge import (
     GeminiStream,
@@ -108,89 +112,176 @@ _GEMINI_MODEL_GET = re.compile(r"^/v[\w.]+/models/[^/:]+$")
 
 
 # --------------------------------------------------------------- configuration
-def _env_int(name: str, default: int) -> int:
+def _is_loopback(host: str) -> bool:
+    """True for addresses that only the local machine can reach.
+
+    Used by build_server to refuse non-loopback binds that would expose an
+    unauthenticated proxy (and its upstream API key) to the network."""
+    if not host:
+        return False
+    if host.lower() in ("localhost", "127.0.0.1", "::1", "[::1]"):
+        return True
     try:
-        return int(os.environ.get(name, "") or default)
+        return __import__("ipaddress").ip_address(host.strip("[]")).is_loopback
     except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, "") or default)
-    except ValueError:
-        return default
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
+        return False  # hostnames other than "localhost" are not loopback
 
 
 class ProxyConfig:
-    """All knobs come from env vars unless overridden by CLI flags."""
+    """All knobs come from env vars unless overridden by CLI flags.
+
+    Precedence (P1-G5): defaults < ``CS_CONFIG_FILE`` (JSON object keyed by
+    env-var names, e.g. {"CS_MAX_BODY_MB": 16}) < environment. Unknown
+    ``CS_*`` keys in the file are refused at startup — typos must not be
+    silently ignored (CS_MAX_CONTET_TOKENS would otherwise configure nothing)."""
+
+    # every knob this file understands; anything else in CS_CONFIG_FILE is a typo
+    KNOWN_VARS = frozenset({
+        "CS_HOST", "CS_PORT", "CS_DB", "CS_SESSION", "CS_UPSTREAM_BACKEND",
+        "CS_UPSTREAM", "CS_UPSTREAM_API_KEY", "CS_UPSTREAM_PROTOCOL",
+        "CS_UPSTREAM_HEADERS", "CS_UPSTREAM_AIMD", "CS_MIN_UPSTREAM_INTERVAL",
+        "CS_MAX_UPSTREAM_INTERVAL", "CS_REQUEST_TIMEOUT", "CS_MAX_BODY_MB",
+        "CS_MODEL_MAP", "CS_MODELS", "CS_RECALL_HINT", "CS_IDLE_FLUSH_SECS",
+        "CS_KEEPER_TTL", "CS_LOG", "CS_PROXY_TOKEN", "CS_ALLOW_UNSAFE_BIND",
+        "CS_DRAIN_TIMEOUT", "CS_NODE_BIN", "CS_CONFIG_FILE",
+        "CS_RETENTION_DAYS", "CS_TLS_CERT", "CS_TLS_KEY",
+        # policy knobs (validated again by Policy.from_dict)
+        "CS_MAX_CONTEXT_TOKENS", "CS_RESPONSE_RESERVE_TOKENS",
+        "CS_PROTECT_RECENT_MESSAGES", "CS_MUST_KEEP_SCORE",
+        "CS_MIN_ARCHIVE_TOKENS", "CS_PROTECT_FIRST_TURN",
+        "CS_ALLOW_CROSS_SESSION_RECALL", "CS_CURATION",
+        "CS_SUPERSEDE_KEEP_LAST", "CS_STALE_SWEEP", "CS_STALE_AFTER_MESSAGES",
+        "CS_STALE_MAX_SCORE", "CS_STALE_MIN_TOKENS",
+    })
 
     def __init__(self) -> None:
-        self.host = os.environ.get("CS_HOST", "127.0.0.1")
-        self.port = _env_int("CS_PORT", 8787)
-        self.db_path = os.environ.get("CS_DB", "contextsweep.db")
-        self.session = os.environ.get("CS_SESSION", "proxy")
-        self.backend = os.environ.get("CS_UPSTREAM_BACKEND", "generic").lower()
-        self.upstream = os.environ.get("CS_UPSTREAM", "").rstrip("/")
-        self.upstream_api_key = os.environ.get("CS_UPSTREAM_API_KEY", "")
-        self.request_timeout = _env_int("CS_REQUEST_TIMEOUT", 600)
-        self.min_upstream_interval = _env_float("CS_MIN_UPSTREAM_INTERVAL", 0.0)
-        self.aimd = _env_bool("CS_UPSTREAM_AIMD", False)
-        self.max_upstream_interval = _env_float("CS_MAX_UPSTREAM_INTERVAL", 30.0)
-        self.max_body_mb = _env_int("CS_MAX_BODY_MB", 64)
-        self.recall_hint = _env_bool("CS_RECALL_HINT", True)
-        self.idle_flush_secs = _env_int("CS_IDLE_FLUSH_SECS", 900)
-        self.log_path = os.environ.get("CS_LOG", "")
-        self.node_bin = os.environ.get("CS_NODE_BIN", "") or (shutil.which("node") or "node")
+        # CS_CONFIG_FILE: JSON object of env-var-name -> value; env wins
+        self.config_file = os.environ.get("CS_CONFIG_FILE", "")
+        self._file: Dict[str, Any] = {}
+        if self.config_file:
+            try:
+                with open(self.config_file, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError) as e:
+                raise SystemExit(f"CS_CONFIG_FILE {self.config_file}: {e}")
+            if not isinstance(data, dict):
+                raise SystemExit("CS_CONFIG_FILE must contain a JSON object "
+                                 "keyed by env-var names (e.g. {\"CS_HOST\": ...})")
+            unknown = sorted(k for k in data if k not in self.KNOWN_VARS)
+            if unknown:
+                raise SystemExit(
+                    f"CS_CONFIG_FILE: unknown keys {unknown} — check for "
+                    "typos against the documented CS_* variables")
+            self._file = data
+
+        self.host = self._cfg_str("CS_HOST", "127.0.0.1")
+        self.port = self._cfg_int("CS_PORT", 8787)
+        self.db_path = self._cfg_str("CS_DB", "contextsweep.db")
+        self.session = self._cfg_str("CS_SESSION", "proxy")
+        self.backend = self._cfg_str("CS_UPSTREAM_BACKEND", "generic").lower()
+        self.upstream = self._cfg_str("CS_UPSTREAM", "").rstrip("/")
+        self.upstream_api_key = self._cfg_str("CS_UPSTREAM_API_KEY", "")
+        self.request_timeout = self._cfg_int("CS_REQUEST_TIMEOUT", 600)
+        self.min_upstream_interval = self._cfg_float("CS_MIN_UPSTREAM_INTERVAL", 0.0)
+        self.aimd = self._cfg_bool("CS_UPSTREAM_AIMD", False)
+        self.max_upstream_interval = self._cfg_float("CS_MAX_UPSTREAM_INTERVAL", 30.0)
+        self.max_body_mb = self._cfg_int("CS_MAX_BODY_MB", 64)
+        self.recall_hint = self._cfg_bool("CS_RECALL_HINT", True)
+        self.idle_flush_secs = self._cfg_int("CS_IDLE_FLUSH_SECS", 900)
+        self.log_path = self._cfg_str("CS_LOG", "")
+        # local access control: when set, every request must carry the token
+        # via header ``x-cs-token`` (or ``Authorization: Bearer <token>``) or
+        # it is refused with 401. Pair it with a non-loopback bind.
+        self.proxy_token = self._cfg_str("CS_PROXY_TOKEN", "")
+        # non-loopback binds without CS_PROXY_TOKEN are refused at startup;
+        # this opt-in accepts an open proxy on a trusted network (e.g. inside
+        # a container/VPN where TLS terminates elsewhere). You are warned.
+        self.allow_unsafe_bind = self._cfg_bool("CS_ALLOW_UNSAFE_BIND", False)
+        # graceful shutdown: seconds to wait for in-flight requests before
+        # flushing session leftovers and closing the archive
+        self.drain_timeout = self._cfg_int("CS_DRAIN_TIMEOUT", 10)
+        # bounded memory (P1-G3): drop per-session keepers idle for this many
+        # seconds (their archive rows persist; 0 disables eviction)
+        self.keeper_ttl = self._cfg_float("CS_KEEPER_TTL", 1800.0)
+        # retention as code (P1-G4): purge archive rows/events older than
+        # this many days at startup (pin-protected; 0 disables)
+        self.retention_days = self._cfg_float("CS_RETENTION_DAYS", 0.0)
+        # optional TLS termination on the proxy listener (P2): serve https
+        # directly instead of relying on a sidecar/reverse proxy
+        self.tls_cert = self._cfg_str("CS_TLS_CERT", "")
+        self.tls_key = self._cfg_str("CS_TLS_KEY", "")
+        self.node_bin = self._cfg_str("CS_NODE_BIN", "") or (shutil.which("node") or "node")
         # model rename table "clientname=upstreamname,..." for generic upstreams
         self.model_map: Dict[str, str] = {}
-        for pair in os.environ.get("CS_MODEL_MAP", "").split(","):
+        for pair in self._cfg_str("CS_MODEL_MAP", "").split(","):
             if "=" in pair:
                 a, b = pair.split("=", 1)
                 self.model_map[a.strip()] = b.strip()
         # model list served on GET /v1/models
-        self.models = [m for m in os.environ.get("CS_MODELS", "glm-4-plus").split(",") if m]
+        self.models = [m for m in self._cfg_str("CS_MODELS", "glm-4-plus").split(",") if m]
         # upstream wire protocol for the generic backend: openai (default) |
         # anthropic | gemini — any client protocol can target any gateway
-        self.upstream_protocol = os.environ.get("CS_UPSTREAM_PROTOCOL",
-                                                "openai").lower()
+        self.upstream_protocol = self._cfg_str("CS_UPSTREAM_PROTOCOL",
+                                               "openai").lower()
         if self.upstream_protocol not in ("openai", "anthropic", "gemini"):
             raise SystemExit("CS_UPSTREAM_PROTOCOL must be openai, anthropic or gemini")
         # extra headers merged into every upstream request (JSON object) —
         # custom gateways that need e.g. CF-Access-* or vendor-specific keys
         try:
             self.upstream_headers = {str(k): str(v) for k, v in json.loads(
-                os.environ.get("CS_UPSTREAM_HEADERS", "") or "{}").items()}
+                self._cfg_str("CS_UPSTREAM_HEADERS", "") or "{}").items()}
         except ValueError as e:
             raise SystemExit(f"CS_UPSTREAM_HEADERS must be a JSON object: {e}")
         # policy overrides (same names as Policy fields)
         self.policy_env = {
-            "max_context_tokens": _env_int("CS_MAX_CONTEXT_TOKENS", Policy.max_context_tokens),
-            "response_reserve_tokens": _env_int("CS_RESPONSE_RESERVE_TOKENS",
-                                                Policy.response_reserve_tokens),
-            "protect_recent_messages": _env_int("CS_PROTECT_RECENT_MESSAGES",
-                                                Policy.protect_recent_messages),
-            "must_keep_score": _env_float("CS_MUST_KEEP_SCORE", Policy.must_keep_score),
-            "min_archive_tokens": _env_int("CS_MIN_ARCHIVE_TOKENS", Policy.min_archive_tokens),
-            "protect_first_turn": _env_bool("CS_PROTECT_FIRST_TURN", Policy.protect_first_turn),
-            "allow_cross_session_recall": _env_bool("CS_ALLOW_CROSS_SESSION_RECALL", True),
+            "max_context_tokens": self._cfg_int("CS_MAX_CONTEXT_TOKENS", Policy.max_context_tokens),
+            "response_reserve_tokens": self._cfg_int("CS_RESPONSE_RESERVE_TOKENS",
+                                                     Policy.response_reserve_tokens),
+            "protect_recent_messages": self._cfg_int("CS_PROTECT_RECENT_MESSAGES",
+                                                     Policy.protect_recent_messages),
+            "must_keep_score": self._cfg_float("CS_MUST_KEEP_SCORE", Policy.must_keep_score),
+            "min_archive_tokens": self._cfg_int("CS_MIN_ARCHIVE_TOKENS", Policy.min_archive_tokens),
+            "protect_first_turn": self._cfg_bool("CS_PROTECT_FIRST_TURN", Policy.protect_first_turn),
+            "allow_cross_session_recall": self._cfg_bool("CS_ALLOW_CROSS_SESSION_RECALL", True),
             # v0.5 curation (liveness, not budget)
-            "curation_mode": os.environ.get("CS_CURATION", Policy.curation_mode),
-            "supersede_keep_last": _env_int("CS_SUPERSEDE_KEEP_LAST",
-                                            Policy.supersede_keep_last),
-            "stale_sweep": _env_bool("CS_STALE_SWEEP", Policy.stale_sweep),
-            "stale_after_messages": _env_int("CS_STALE_AFTER_MESSAGES",
-                                             Policy.stale_after_messages),
-            "stale_max_score": _env_float("CS_STALE_MAX_SCORE", Policy.stale_max_score),
-            "stale_min_tokens": _env_int("CS_STALE_MIN_TOKENS", Policy.stale_min_tokens),
+            "curation_mode": self._cfg_str("CS_CURATION", Policy.curation_mode),
+            "supersede_keep_last": self._cfg_int("CS_SUPERSEDE_KEEP_LAST",
+                                                 Policy.supersede_keep_last),
+            "stale_sweep": self._cfg_bool("CS_STALE_SWEEP", Policy.stale_sweep),
+            "stale_after_messages": self._cfg_int("CS_STALE_AFTER_MESSAGES",
+                                                  Policy.stale_after_messages),
+            "stale_max_score": self._cfg_float("CS_STALE_MAX_SCORE", Policy.stale_max_score),
+            "stale_min_tokens": self._cfg_int("CS_STALE_MIN_TOKENS", Policy.stale_min_tokens),
         }
+
+    # -- CS_CONFIG_FILE-aware access (env wins over file over default) --------
+    def _cfg_str(self, name: str, default: str = "") -> str:
+        v = os.environ.get(name)
+        if v:
+            return v
+        if name in self._file and self._file[name] is not None:
+            return str(self._file[name])
+        return default
+
+    def _cfg_int(self, name: str, default: int) -> int:
+        try:
+            return int(self._cfg_str(name, "") or default)
+        except ValueError:
+            return default
+
+    def _cfg_float(self, name: str, default: float) -> float:
+        try:
+            return float(self._cfg_str(name, "") or default)
+        except ValueError:
+            return default
+
+    def _cfg_bool(self, name: str, default: bool) -> bool:
+        if name in self._file and isinstance(self._file[name], bool):
+            return self._file[name]  # real JSON booleans in the config file
+        raw = os.environ.get(name)
+        if raw is None or raw == "":
+            return default
+        return raw.strip().lower() not in ("0", "false", "no", "off")
 
     def policy(self) -> Policy:
         return Policy.from_dict(dict(self.policy_env))
@@ -219,31 +310,84 @@ class ProxyConfig:
 class SessionHub:
     """Per-session ContextSweeps around one shared Archive.
 
-    A coarse lock serializes prepare/flush/archive operations (Archive's
-    sqlite3 connection is check_same_thread=False; the lock makes threaded
-    request handling safe without per-thread connections). Upstream I/O and
-    streaming happen outside the lock.
-    """
+    Locking model (P1-G3): a *per-session* lock serializes each session's
+    prepare/flush/archive work; sessions no longer block each other at the
+    hub. The shared Archive's sqlite3 connection is check_same_thread=False —
+    cross-thread statement safety comes from SQLite's serialized library
+    mutex (statement-atomic); cross-session interleaving is safe because
+    every row is keyed by session. Upstream I/O and streaming happen outside
+    the session lock. The keeper registry and ``_last`` map are guarded by
+    ``_registry_lock``, which is never held while a session lock is waited
+    on (no deadlock by construction)."""
 
     def __init__(self, cfg: ProxyConfig) -> None:
         self.cfg = cfg
         self.archive = Archive(cfg.db_path)
         self._keepers: Dict[str, ContextSweep] = {}
         self._last: Dict[str, Dict[str, Any]] = {}  # session -> originals for idle flush
-        self._lock = threading.RLock()
+        # per-session locks: threading.Lock (has .locked()); never nest
+        # a session lock inside another acquisition of the same lock
+        self._locks: Dict[str, threading.Lock] = {}
+        self._keeper_used: Dict[str, float] = {}  # session -> last touch time
+        self._registry_lock = threading.RLock()
+        # set by CkProxy after construction; None in plain CLI/manager usage
+        self.metrics: Optional["Metrics"] = None
+
+    # -- locking / registry ---------------------------------------------------
+    def _session_lock(self, session: str) -> threading.Lock:
+        with self._registry_lock:
+            lk = self._locks.get(session)
+            if lk is None:
+                lk = self._locks[session] = threading.Lock()
+            return lk
+
+    def keeper(self, session: str) -> ContextSweep:
+        with self._registry_lock:
+            k = self._keepers.get(session)
+            if k is None:
+                k = self._keepers[session] = ContextSweep(
+                    policy=self.cfg.policy(), archive=self.archive,
+                    session=session)
+            self._keeper_used[session] = time.time()
+            return k
+
+    def evict_idle_keepers(self) -> int:
+        """Bounded-memory G3: drop keepers idle for CS_KEEPER_TTL seconds.
+
+        Sessions with pending idle-flush messages are kept (they still owe
+        the archive a write); sessions whose lock is held are skipped this
+        round (a request is mid-prepare). Returns sessions evicted."""
+        ttl = self.cfg.keeper_ttl
+        if ttl <= 0:
+            return 0
+        now = time.time()
+        evicted = 0
+        with self._registry_lock:
+            stale = [s for s, t in self._keeper_used.items() if now - t > ttl]
+            for s in stale:
+                if s in self._last:       # pending G2 flush — keep it
+                    continue
+                lk = self._locks.get(s)   # busy mid-prepare — skip this round
+                if lk is not None and lk.locked():
+                    continue
+                self._keepers.pop(s, None)
+                self._locks.pop(s, None)
+                self._keeper_used.pop(s, None)
+                evicted += 1
+        return evicted
 
     # -- keepers / passes ---------------------------------------------------
-    def keeper(self, session: str) -> ContextSweep:
-        with self._lock:
-            if session not in self._keepers:
-                self._keepers[session] = ContextSweep(
-                    policy=self.cfg.policy(), archive=self.archive, session=session)
-            return self._keepers[session]
-
     def prepare(self, session: str, system: Optional[str],
                 messages: List[Dict[str, Any]]):
-        with self._lock:
-            return self.keeper(session).prepare(system=system, messages=messages)
+        with self._session_lock(session):
+            mc = self.keeper(session).prepare(system=system, messages=messages)
+        m = self.metrics  # read outside the lock: counters take their own lock
+        if m is not None:
+            m.incr("cs_tokens_before_total", n=mc.report.tokens_before)
+            m.incr("cs_tokens_after_total", n=mc.report.tokens_after)
+            for r in mc.report.evicted:
+                m.incr("cs_evictions_total", {"reason": r.reason})
+        return mc
 
     def ingest(self, session: str, msgs: List[Dict[str, Any]]) -> None:
         """Archive messages that might otherwise die with the window (G2).
@@ -255,35 +399,46 @@ class SessionHub:
         msgs = [m for m in msgs if m.get("role") != "system"]
         if not msgs:
             return
-        with self._lock:
+        with self._session_lock(session):
             self.keeper(session).flush(messages=msgs)
 
     def track(self, session: str, system: Optional[str],
               messages: List[Dict[str, Any]]) -> None:
-        with self._lock:
+        with self._registry_lock:
             self._last[session] = {
                 "ts": time.time(), "system": system, "messages": messages,
             }
 
     def idle_flush(self) -> None:
-        """Background G2: archive leftovers of sessions gone quiet."""
+        """Background G2: archive leftovers of sessions gone quiet, and keep
+        the keeper registry bounded (G3)."""
         cutoff = self.cfg.idle_flush_secs
         while True:
             time.sleep(15)
             if cutoff <= 0:
                 continue
-            now = time.time()
-            with self._lock:
-                due = [s for s, v in self._last.items() if now - v["ts"] > cutoff]
-            for s in due:
-                with self._lock:
-                    snap = self._last.pop(s, None)
-                if snap:
-                    self.ingest(s, snap["messages"])
-                    self.archive.log_event(s, "idle_flush", detail="proxy G2 flush")
+            try:
+                now = time.time()
+                with self._registry_lock:
+                    due = [s for s, v in self._last.items()
+                           if now - v["ts"] > cutoff]
+                for s in due:
+                    with self._registry_lock:
+                        snap = self._last.pop(s, None)
+                    if snap:
+                        self.ingest(s, snap["messages"])
+                        self.archive.log_event(s, "idle_flush",
+                                               detail="proxy G2 flush")
+                self.evict_idle_keepers()
+            except Exception as e:  # noqa: BLE001 — the flusher must survive
+                # a database hiccup should not silently kill idle flushing;
+                # swallow and keep looping (best-effort G2 guarantee)
+                print(f"{{\"dir\":\"error\",\"where\":\"idle_flush\","
+                      f"\"error\":{json.dumps(str(e))}}}", file=sys_err,
+                      flush=True)
 
     def stats(self) -> Dict[str, Any]:
-        with self._lock:
+        with self._registry_lock:
             sessions = sorted(self._keepers.keys())
         return {s: self.keeper(s).stats() for s in sessions}
 
@@ -474,6 +629,10 @@ class CompletionAccumulator:
         return self._calls.setdefault(i, {"id": "", "name": "", "args": ""})
 
     def feed_line(self, line: str) -> None:
+        """Fold one SSE line into the assistant message. Defensive against
+        hostile shapes (fuzz harness P1-G6): truthy-but-wrong container types
+        ({"choices": True}) used to raise TypeError here — every nested
+        collection is type-checked before use."""
         obj = _sse_payload(line)
         if obj is None or obj == "[DONE]":
             if obj == "[DONE]":
@@ -482,70 +641,95 @@ class CompletionAccumulator:
         if not isinstance(obj, dict):
             return
         self.model = obj.get("model", self.model)
-        if obj.get("usage"):
-            self.usage = obj["usage"]
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            self.usage = usage
         # Anthropic SSE shapes (generic claude-code passthrough)
         if obj.get("type") == "content_block_start":
-            b = obj.get("content_block") or {}
+            b = obj.get("content_block")
+            b = b if isinstance(b, dict) else {}
             if b.get("type") == "tool_use":
                 i = obj.get("index", 0)
                 self._anth_blocks[i] = {"id": b.get("id") or f"call_{i}",
                                         "name": b.get("name", ""), "args": ""}
             return
         if obj.get("type") == "content_block_delta":
-            d = obj.get("delta") or {}
+            d = obj.get("delta")
+            d = d if isinstance(d, dict) else {}
             if d.get("type") == "text_delta" and d.get("text"):
                 self.content.append(d["text"])
             elif d.get("type") == "input_json_delta":
                 i = obj.get("index", 0)
                 self._anth_blocks.setdefault(
                     i, {"id": f"call_{i}", "name": "", "args": ""})
-                self._anth_blocks[i]["args"] += d.get("partial_json", "")
+                pj = d.get("partial_json")
+                if isinstance(pj, str):  # hostile: non-string delta chunks
+                    self._anth_blocks[i]["args"] += pj
             return
         if obj.get("type") == "message_delta":
-            d = obj.get("delta") or {}
+            d = obj.get("delta")
+            d = d if isinstance(d, dict) else {}
             if d.get("stop_reason"):
                 self.finish_reason = {"tool_use": "tool_calls",
                                       "max_tokens": "length"}.get(
                     d["stop_reason"], "stop")
             return
         # Gemini SSE shapes (alt=sse upstream)
-        if obj.get("candidates"):
-            cand = (obj.get("candidates") or [{}])[0]
+        cands = obj.get("candidates")
+        cand = (cands[0] if isinstance(cands, list) and cands
+                and isinstance(cands[0], dict) else None)
+        if cand is not None:
             if cand.get("finishReason"):
                 self.finish_reason = {"STOP": "stop", "MAX_TOKENS": "length",
                                       "SAFETY": "content_filter"}.get(
                     cand["finishReason"], "stop")
-            for p in ((cand.get("content") or {}).get("parts") or []):
+            content = cand.get("content")
+            parts = (content.get("parts")
+                     if isinstance(content, dict) else None)
+            for p in (parts if isinstance(parts, list) else []):
+                if not isinstance(p, dict):
+                    continue
                 if p.get("text"):
                     self.content.append(p["text"])
                 elif p.get("functionCall"):
+                    fc = p["functionCall"]
+                    if not isinstance(fc, dict):
+                        continue
                     i = len(self._calls)
                     slot = self._call_slot(i)
                     slot["id"] = f"call_{i}"
-                    slot["name"] = p["functionCall"].get("name", "")
-                    slot["args"] = json.dumps(p["functionCall"].get("args")
-                                              or {}, default=str)
+                    slot["name"] = fc.get("name", "")
+                    slot["args"] = json.dumps(fc.get("args")
+                                              if isinstance(fc.get("args"), dict)
+                                              else {}, default=str)
             um = obj.get("usageMetadata")
-            if um:
+            if isinstance(um, dict):
                 self.usage = {"prompt_tokens": um.get("promptTokenCount") or 0,
                               "completion_tokens":
                               um.get("candidatesTokenCount") or 0,
                               "total_tokens": um.get("totalTokenCount") or 0}
             return
         # OpenAI chat shapes
-        ch = (obj.get("choices") or [{}])[0]
+        chs = obj.get("choices")
+        ch = (chs[0] if isinstance(chs, list) and chs
+              and isinstance(chs[0], dict) else {})
         if ch.get("finish_reason"):
             self.finish_reason = ch["finish_reason"]
         delta = ch.get("delta") or ch.get("message") or {}
+        if not isinstance(delta, dict):
+            delta = {}
         if delta.get("content"):
             self.content.append(delta["content"])
-        for tc in delta.get("tool_calls") or []:
+        tcs = delta.get("tool_calls")
+        for tc in (tcs if isinstance(tcs, list) else []):
+            if not isinstance(tc, dict):
+                continue
             i = tc.get("index", 0)
             slot = self._call_slot(i)
             if tc.get("id"):
                 slot["id"] = tc["id"]
-            fn = tc.get("function") or {}
+            fn = tc.get("function")
+            fn = fn if isinstance(fn, dict) else {}
             if fn.get("name"):
                 slot["name"] = fn["name"]
             if fn.get("arguments"):
@@ -580,6 +764,132 @@ class CompletionAccumulator:
 
 
 # ------------------------------------------------------------------- server
+# ------------------------------------------------------------------- metrics
+class Metrics:
+    """Hand-rolled Prometheus exposition registry — no dependencies (G2).
+
+    Counters, labeled counters and a latency histogram, rendered in the
+    Prometheus text format (``text/plain; version=0.0.4``) on GET /metrics.
+    Thread-safe; every scrape also reads archive/session gauges live."""
+
+    HIST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+                    10.0, 30.0, 120.0)
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counters: Dict[tuple, float] = {}
+        self._gauges: Dict[tuple, float] = {}
+        self._hist: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _key(name: str, labels: Optional[Dict[str, str]]) -> tuple:
+        return (name, tuple(sorted((labels or {}).items())))
+
+    def incr(self, name: str, labels: Optional[Dict[str, str]] = None,
+             n: float = 1.0) -> None:
+        with self._lock:
+            k = self._key(name, labels)
+            self._counters[k] = self._counters.get(k, 0.0) + n
+
+    def gauge(self, name: str, value: float,
+              labels: Optional[Dict[str, str]] = None) -> None:
+        with self._lock:
+            self._gauges[self._key(name, labels)] = value
+
+    def observe(self, name: str, value: float) -> None:
+        with self._lock:
+            h = self._hist.setdefault(name, {
+                "buckets": self.HIST_BUCKETS,
+                "counts": [0] * len(self.HIST_BUCKETS),
+                "sum": 0.0, "count": 0})
+            for i, le in enumerate(h["buckets"]):
+                if value <= le:
+                    h["counts"][i] += 1
+            h["sum"] += value
+            h["count"] += 1
+
+    @staticmethod
+    def _fmt(v: float) -> str:
+        return str(int(v)) if float(v).is_integer() else repr(round(v, 6))
+
+    @staticmethod
+    def _labels_str(labels: tuple) -> str:
+        if not labels:
+            return ""
+        body = ",".join(f'{k}={json.dumps(v)}' for k, v in labels)
+        return f"{{{body}}}"
+
+    def render(self) -> str:
+        with self._lock:
+            counters = dict(self._counters)
+            gauges = dict(self._gauges)
+            hist = {k: {**v} for k, v in self._hist.items()}
+        lines: List[str] = []
+        # counters + gauges, grouped by metric name for HELP/TYPE headers
+        gauge_names = {name for (name, _labels) in gauges}
+        by_name: Dict[str, List[tuple]] = {}
+        for (name, labels), v in sorted(counters.items()):
+            by_name.setdefault(name, []).append((labels, v))
+        for (name, labels), v in sorted(gauges.items()):
+            by_name.setdefault(name, []).append((labels, v))
+        for name, entries in sorted(by_name.items()):
+            lines.append(f"# TYPE {name} "
+                         f"{'gauge' if name in gauge_names else 'counter'}")
+            for labels, v in entries:
+                lines.append(f"{name}{self._labels_str(labels)} {self._fmt(v)}")
+        for name in sorted(hist):
+            h = hist[name]
+            lines.append(f"# TYPE {name} histogram")
+            for le, c in zip(h["buckets"], h["counts"]):
+                lines.append(f'{name}_bucket{{le="{le}"}} {self._fmt(c)}')
+            lines.append(f'{name}_bucket{{le="+Inf"}} {self._fmt(h["count"])}')
+            lines.append(f"{name}_sum {self._fmt(h['sum'])}")
+            lines.append(f"{name}_count {self._fmt(h['count'])}")
+        return "\n".join(lines) + "\n"
+
+
+def _new_request_id() -> str:
+    return f"req_{uuid.uuid4().hex[:12]}"
+
+
+def apply_retention(archive: Archive, days: float,
+                    log=None) -> Optional[Dict[str, Any]]:
+    """Retention as code (P1-G4): purge rows older than ``days`` days.
+
+    Called at proxy startup when CS_RETENTION_DAYS > 0; corporate fleets
+    then do not depend on individuals remembering to purge. Pin-protected."""
+    if days <= 0:
+        return None
+    from datetime import datetime, timedelta, timezone
+    cutoff = (datetime.now(timezone.utc) -
+              timedelta(days=days)).isoformat(timespec="seconds")
+    res = archive.purge_all(cutoff)
+    if log:
+        log(dir="retention", retention_days=days, cutoff=cutoff, **res)
+    return res
+
+
+def _metric_route(path: str) -> str:
+    """Low-cardinality route label for cs_requests_total."""
+    if path in ("/health", "/healthz", "/metrics", "/readyz"):
+        return path
+    if path.endswith("/messages/count_tokens"):
+        return "anthropic_count_tokens"
+    if path.endswith(":countTokens"):
+        return "gemini_count_tokens"
+    for suffix, name in (
+            ("/chat/completions", "chat_completions"),
+            ("/completions", "completions"),
+            ("/responses", "responses"),
+            ("/messages", "messages"),
+            ("/models", "models")):
+        if path.endswith(suffix):
+            return name
+    if _GEMINI_EP.match(path):
+        return "gemini_generate"
+    return "other"
+
+
 class CkProxy:
     def __init__(self, cfg: ProxyConfig) -> None:
         self.cfg = cfg
@@ -588,10 +898,62 @@ class CkProxy:
         self.generic = GenericUpstream(cfg)
         self._log_lock = threading.Lock()
         self.started = time.time()
+        self.metrics = Metrics()
+        self.hub.metrics = self.metrics
+        # graceful shutdown bookkeeping (P0-G5)
+        self.shutting_down = False
+        self._inflight = 0
+        self._inflight_cv = threading.Condition()
+
+    # -- graceful shutdown ----------------------------------------------------
+    def begin_request(self) -> None:
+        with self._inflight_cv:
+            self._inflight += 1
+
+    def end_request(self) -> None:
+        with self._inflight_cv:
+            self._inflight -= 1
+            if self._inflight <= 0:
+                self._inflight = 0
+                self._inflight_cv.notify_all()
+
+    def wait_drain(self, timeout: float) -> int:
+        """Wait for in-flight requests to finish; returns the remainder."""
+        deadline_guard = max(0.0, timeout)
+        with self._inflight_cv:
+            self._inflight_cv.wait_for(lambda: self._inflight == 0, deadline_guard)
+            return self._inflight
+
+    def flush_all(self) -> int:
+        """Flush every session's tracked leftovers into the archive now.
+
+        The graceful-shutdown counterpart of idle_flush(): without this, a
+        SIGTERM (docker stop, k8s scale-down) loses the last messages of any
+        session quiet for less than CS_IDLE_FLUSH_SECS."""
+        with self.hub._registry_lock:
+            pending = list(self.hub._last.keys())
+        flushed = 0
+        for s in pending:
+            with self.hub._registry_lock:
+                snap = self.hub._last.pop(s, None)
+            if snap and snap.get("messages"):
+                try:
+                    self.hub.ingest(s, snap["messages"])
+                    self.hub.archive.log_event(
+                        s, "shutdown_flush", detail="graceful shutdown flush")
+                    flushed += 1
+                except Exception as e:  # noqa: BLE001 — shutdown must not crash
+                    self.log(dir="error", session=s, where="shutdown_flush",
+                             error=str(e))
+        return flushed
 
     # -- logging ------------------------------------------------------------
     def log(self, **fields: Any) -> None:
-        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields}
+        rid = request_id_var.get()
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        if rid:
+            rec["rid"] = rid
+        rec.update(fields)
         line = json.dumps(rec, default=str)
         with self._log_lock:
             if self.cfg.log_path:
@@ -612,6 +974,49 @@ class CkProxy:
             "uptime_secs": round(time.time() - self.started, 1),
             "sessions": self.hub.stats(),
         }
+
+    def readiness(self) -> Tuple[bool, Dict[str, Any]]:
+        """P2 /readyz: archive reachable+writable and upstream configured.
+        Liveness (/healthz) means the process is up; readiness is the
+        orchestrator's traffic gate."""
+        detail: Dict[str, Any] = {}
+        ok = True
+        try:
+            self.hub.archive.conn.execute(
+                "SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            detail["archive"] = "ok"
+        except Exception as e:  # closed or corrupted db
+            detail["archive"] = f"error: {e}"
+            ok = False
+        db = self.cfg.db_path
+        if db and db != ":memory:":
+            folder = os.path.dirname(os.path.abspath(db)) or "."
+            writable = os.access(folder, os.W_OK) and (
+                not os.path.exists(db) or os.access(db, os.W_OK))
+            detail["archive_writable"] = bool(writable)
+            if not writable:
+                ok = False
+        if self.cfg.backend == "generic" and not self.cfg.upstream:
+            detail["upstream"] = "unconfigured"
+            ok = False
+        else:
+            detail["upstream"] = "configured"
+        return ok, detail
+
+    def render_metrics(self) -> str:
+        """Prometheus exposition body: counters/histogram + live gauges."""
+        with self.hub._registry_lock:
+            sessions = len(self.hub._keepers)
+        self.metrics.gauge("cs_sessions_active", sessions)
+        self.metrics.gauge("cs_uptime_seconds",
+                           round(time.time() - self.started, 1))
+        try:
+            self.metrics.gauge("cs_archive_items", self.hub.archive.count_items())
+            self.metrics.gauge("cs_archive_events", self.hub.archive.count_events())
+        except Exception as e:  # closed/racing db must not break a scrape
+            self.metrics.incr("cs_archive_gauge_errors_total")
+            self.log(dir="error", where="metrics_gauge", error=str(e))
+        return self.metrics.render()
 
     # -- OpenAI protocol ----------------------------------------------------
     def handle_openai(self, body: Dict[str, Any], incoming: Dict[str, str],
@@ -730,9 +1135,8 @@ class CkProxy:
         except Exception as e:  # never leak a traceback as an HTTP error body
             self.log(dir="error", session=session, endpoint="/v1/chat/completions",
                      error=str(e))
-            return 502, {"Content-Type": "application/json"}, json.dumps(
-                {"error": {"message": f"contextsweep proxy upstream failure: {e}",
-                           "type": "cs_proxy_error"}}).encode()
+            return 502, {"Content-Type": "application/json"}, _err_body(
+                f"contextsweep proxy upstream failure: {e}", CS_ERR_UPSTREAM)
 
     def _zai_request(self, session: str, payload: Dict[str, Any], want_stream: bool,
                      acc: CompletionAccumulator, finish, evict_summary: str
@@ -1733,6 +2137,26 @@ def _chunk(data: bytes) -> bytes:
     return f"{len(data):X}\r\n".encode() + data + b"\r\n"
 
 
+class _BodyTooLarge(ValueError):
+    """Request body exceeded CS_MAX_BODY_MB (mapped to cs_body_too_large)."""
+
+
+# Error taxonomy (P2): stable machine-readable codes on every generic
+# {"error": {...}} body, so monitoring can alert on classes. Native
+# Anthropic/Gemini-shaped upstream errors keep their client-protocol format.
+CS_ERR_AUTH = "cs_auth_required"
+CS_ERR_BAD_REQUEST = "cs_bad_request"
+CS_ERR_BODY_TOO_LARGE = "cs_body_too_large"
+CS_ERR_NOT_FOUND = "cs_not_found"
+CS_ERR_UPSTREAM = "cs_upstream_error"
+CS_ERR_INTERNAL = "cs_internal_error"
+
+
+def _err_body(message: str, code: str, etype: str = "cs_proxy_error") -> bytes:
+    return json.dumps({"error": {"message": message, "type": etype,
+                                 "code": code}}).encode()
+
+
 sys_err = __import__("sys").stderr
 
 
@@ -1754,6 +2178,16 @@ class Handler(BaseHTTPRequestHandler):
             out["x-cs-query-key"] = q["key"][0]
         return out
 
+    def _drain(self, length: int, cap: int = 256 * 1024 * 1024) -> None:
+        """Consume an oversized declared body so the client can still read
+        the 4xx/400 response instead of racing a broken pipe."""
+        remaining = min(length, cap)
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def _read_body(self) -> bytes:
         limit = self.proxy.cfg.max_body_mb * 1024 * 1024
         te = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -1768,16 +2202,20 @@ class Handler(BaseHTTPRequestHandler):
                 buf += self.rfile.read(size)
                 self.rfile.readline(65536)
                 if len(buf) > limit:
-                    raise ValueError("body too large")
+                    raise _BodyTooLarge("request body exceeds CS_MAX_BODY_MB")
             return bytes(buf)
         length = int(self.headers.get("Content-Length") or 0)
         if length > limit:
-            raise ValueError("body too large")
+            self._drain(length)
+            raise _BodyTooLarge("request body exceeds CS_MAX_BODY_MB")
         return self.rfile.read(length) if length else b""
 
     def _send_json(self, status: int, payload: bytes,
                    extra: Optional[Dict[str, str]] = None) -> None:
         self.send_response(status)
+        rid = request_id_var.get()
+        if rid:  # correlate client-side logs with proxy logs + archive events
+            self.send_header("X-CS-Request-Id", rid)
         self.send_header("Content-Type", extra.get("Content-Type", "application/json")
                          if extra else "application/json")
         for k, v in (extra or {}).items():
@@ -1790,6 +2228,9 @@ class Handler(BaseHTTPRequestHandler):
     def _send_stream(self, status: int, headers: Dict[str, str],
                      gen: Iterator[bytes]) -> None:
         self.send_response(status)
+        rid = request_id_var.get()
+        if rid:
+            self.send_header("X-CS-Request-Id", rid)
         for k, v in headers.items():
             self.send_header(k, v)
         self.send_header("Transfer-Encoding", "chunked")
@@ -1802,9 +2243,52 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     # -- routes -------------------------------------------------------------
+    def _check_auth(self, path: str) -> bool:
+        """Local access control: CS_PROXY_TOKEN gates every route except
+        /healthz and /readyz (orchestrator probes cannot carry secrets).
+        Token comparison is constant-time."""
+        tok = self.proxy.cfg.proxy_token
+        if not tok or path in ("/healthz", "/readyz"):
+            return True
+        incoming = self.headers.get("x-cs-token") or ""
+        if not incoming:
+            auth = self.headers.get("Authorization") or ""
+            if auth.startswith("Bearer "):
+                incoming = auth[len("Bearer "):]
+        if incoming and hmac.compare_digest(incoming, tok):
+            return True
+        self.proxy.metrics.incr("cs_auth_failures_total")
+        self._send_json(401, _err_body(
+            "unauthorized: missing or invalid x-cs-token "
+            "header (CS_PROXY_TOKEN is set on this proxy)", CS_ERR_AUTH),
+            {"WWW-Authenticate": "Bearer"})
+        return False
+
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
-        if path == "/health" or path == "/healthz":
+        if not self._check_auth(path):
+            return
+        request_id_var.set(_new_request_id())
+        self.proxy.metrics.incr(
+            "cs_requests_total",
+            {"method": "GET", "route": _metric_route(path)})
+        t0 = time.time()
+        try:
+            self._get_route(path)
+        finally:
+            self.proxy.metrics.observe("cs_request_latency_seconds",
+                                       time.time() - t0)
+
+    def _get_route(self, path: str) -> None:
+        if path == "/metrics":
+            self._send_json(200, self.proxy.render_metrics().encode(),
+                            {"Content-Type": "text/plain; version=0.0.4"})
+        elif path == "/readyz":
+            ok, detail = self.proxy.readiness()
+            self._send_json(200 if ok else 503, json.dumps(
+                {"ready": ok, "service": "contextsweep-proxy",
+                 **detail}).encode())
+        elif path == "/health" or path == "/healthz":
             self._send_json(200, json.dumps(self.proxy.health(), indent=2).encode())
         elif _GEMINI_MODEL_GET.match(path):
             # gemini CLI / genai SDK probes; the proxy serves any model name
@@ -1827,8 +2311,8 @@ class Handler(BaseHTTPRequestHandler):
                                                 "countTokens"]}
                 for m in cfg.models]}).encode())
         else:
-            self._send_json(404, json.dumps(
-                {"error": {"message": f"no route {path}"}}).encode())
+            self._send_json(404, _err_body(f"no route {path}",
+                                           CS_ERR_NOT_FOUND))
 
     def do_OPTIONS(self) -> None:  # CORS preflight (browser-based agents)
         self.send_response(204)
@@ -1840,18 +2324,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
+        if not self._check_auth(path):
+            return
+        request_id_var.set(_new_request_id())
+        self.proxy.begin_request()
+        self.proxy.metrics.incr(
+            "cs_requests_total",
+            {"method": "POST", "route": _metric_route(path)})
+        t0 = time.time()
+        status: Optional[int] = None
+        try:
+            status = self._post_route(path)
+        finally:
+            self.proxy.end_request()
+            if status is not None:
+                self.proxy.metrics.incr("cs_responses_total",
+                                        {"status": str(status)})
+            self.proxy.metrics.observe("cs_request_latency_seconds",
+                                       time.time() - t0)
+
+    def _post_route(self, path: str) -> Optional[int]:
         try:
             body_bytes = self._read_body()
+        except _BodyTooLarge as e:
+            self.proxy.metrics.incr("cs_bad_requests_total", {"where": "body"})
+            self._send_json(400, _err_body(str(e), CS_ERR_BODY_TOO_LARGE))
+            return None
         except (ValueError, OSError) as e:
-            self._send_json(400, json.dumps(
-                {"error": {"message": f"bad request body: {e}"}}).encode())
-            return
+            self.proxy.metrics.incr("cs_bad_requests_total", {"where": "body"})
+            self._send_json(400, _err_body(f"bad request body: {e}",
+                                           CS_ERR_BAD_REQUEST))
+            return None
         try:
             body = json.loads(body_bytes or b"{}")
         except ValueError:
-            self._send_json(400, json.dumps(
-                {"error": {"message": "request body is not JSON"}}).encode())
-            return
+            self.proxy.metrics.incr("cs_bad_requests_total", {"where": "json"})
+            self._send_json(400, _err_body("request body is not JSON",
+                                           CS_ERR_BAD_REQUEST))
+            return None
         incoming = self._incoming_headers()
         want_stream = bool(body.get("stream"))
         mg = _GEMINI_EP.match(path)
@@ -1866,7 +2376,7 @@ class Handler(BaseHTTPRequestHandler):
                 for m in (body.get("messages") or []):
                     total += estimate_tokens(message_text(m))
                 self._send_json(200, json.dumps({"input_tokens": total}).encode())
-                return
+                return None
             elif path.endswith(":countTokens"):
                 # gemini CLI equivalent
                 total = estimate_tokens(
@@ -1876,7 +2386,7 @@ class Handler(BaseHTTPRequestHandler):
                         if isinstance(p, dict) and p.get("text"):
                             total += estimate_tokens(p["text"])
                 self._send_json(200, json.dumps({"totalTokens": total}).encode())
-                return
+                return None
             elif path.endswith("/responses"):
                 status, hdrs, data = self.proxy.handle_responses(
                     body, incoming, want_stream)
@@ -1889,21 +2399,23 @@ class Handler(BaseHTTPRequestHandler):
                     mg.group("method") == "streamGenerateContent",
                     mg.group("model"), mg.group("method"))
             else:
-                self._send_json(404, json.dumps(
-                    {"error": {"message": f"no route {path}"}}).encode())
-                return
+                self.proxy.metrics.incr("cs_responses_total", {"status": "404"})
+                self._send_json(404, _err_body(f"no route {path}",
+                                               CS_ERR_NOT_FOUND))
+                return None
         except (BrokenPipeError, ConnectionResetError):
             raise
         except Exception as e:  # last-resort: tool results must never raise
             self.proxy.log(dir="error", endpoint=path, error=repr(e))
-            self._send_json(500, json.dumps(
-                {"error": {"message": f"contextsweep proxy internal error: {e}",
-                           "type": "cs_proxy_error"}}).encode())
-            return
+            self.proxy.metrics.incr("cs_responses_total", {"status": "500"})
+            self._send_json(500, _err_body(
+                f"contextsweep proxy internal error: {e}", CS_ERR_INTERNAL))
+            return None
         if isinstance(data, bytes):
             self._send_json(status, data, hdrs)
         else:
             self._send_stream(status, hdrs, data)
+        return status
 
 
 def build_server(cfg: Optional[ProxyConfig] = None) -> Tuple[ThreadingHTTPServer, CkProxy]:
@@ -1911,9 +2423,24 @@ def build_server(cfg: Optional[ProxyConfig] = None) -> Tuple[ThreadingHTTPServer
     if cfg.backend == "generic" and not cfg.upstream:
         raise SystemExit("CS_UPSTREAM_BACKEND=generic needs CS_UPSTREAM, e.g. "
                          "https://api.openai.com/v1 (or use CS_UPSTREAM_BACKEND=zai)")
+    if not _is_loopback(cfg.host) and not cfg.proxy_token and not cfg.allow_unsafe_bind:
+        raise SystemExit(
+            f"refusing to bind {cfg.host}: a non-loopback proxy without "
+            "CS_PROXY_TOKEN is open to the whole network. Set CS_PROXY_TOKEN "
+            "(clients send header 'x-cs-token: <token>'), bind 127.0.0.1, or "
+            "set CS_ALLOW_UNSAFE_BIND=1 to accept the risk explicitly.")
     proxy = CkProxy(cfg)
     server = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
     server.daemon_threads = True
+    if cfg.tls_cert and cfg.tls_key:  # P2: TLS termination on the listener
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        except (ssl.SSLError, OSError) as e:
+            raise SystemExit(f"CS_TLS_CERT/CS_TLS_KEY: {e}")
+    elif bool(cfg.tls_cert) != bool(cfg.tls_key):
+        raise SystemExit("CS_TLS_CERT and CS_TLS_KEY must be set together")
     server.proxy = proxy  # type: ignore[attr-defined]
     Handler.proxy = proxy
     flusher = threading.Thread(target=proxy.hub.idle_flush, daemon=True)
@@ -1932,20 +2459,58 @@ def main() -> None:
     if args.port:
         cfg.port = args.port
     server, proxy = build_server(cfg)
+    applied = apply_retention(proxy.hub.archive, cfg.retention_days,
+                              log=proxy.log)
+    if applied:
+        print(f"retention: removed {applied['items']} items / "
+              f"{applied['events']} events older than "
+              f"{cfg.retention_days} days ({applied['kept_pinned']} pinned kept)",
+              file=sys_err, flush=True)
     proxy.log(dir="startup", service="contextsweep-proxy", version=__version__,
               backend=cfg.backend, upstream=cfg.upstream or "(zai sdk)",
               db=cfg.db_path, session_default=cfg.session,
               listen=f"{cfg.host}:{cfg.port}",
+              auth=("token" if cfg.proxy_token else "open"),
+              unsafe_bind=not _is_loopback(cfg.host) and not cfg.proxy_token,
+              tls=bool(cfg.tls_cert and cfg.tls_key),
+              config_file=cfg.config_file or "(env only)",
               max_context_tokens=cfg.policy_env["max_context_tokens"],
               curation_mode=cfg.policy_env["curation_mode"],
               idle_flush_secs=cfg.idle_flush_secs)
     print(f"contextsweep-proxy v{__version__} listening on http://{cfg.host}:{cfg.port} "
           f"(backend={cfg.backend}, db={cfg.db_path}) — agents point here, "
           f"prepare() runs on every request.", file=sys_err, flush=True)
+
+    # graceful shutdown (P0-G5): SIGTERM/SIGINT stop the accept loop from a
+    # side thread (server.shutdown() deadlocks when called from the
+    # serve_forever thread), then in-flight requests drain, every session's
+    # tracked leftovers are flushed into the archive, and the database closes
+    # cleanly — docker stop / k8s scale-down lose nothing.
+    stop_signal: Dict[str, Optional[str]] = {"name": None}
+
+    def _handle_stop(signum, frame) -> None:
+        stop_signal["name"] = signal.Signals(signum).name
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, sig):
+            try:
+                signal.signal(getattr(signal, sig), _handle_stop)
+            except (ValueError, OSError):  # not the main thread / unsupported
+                pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        stop_signal["name"] = "SIGINT"
+    remaining = proxy.wait_drain(cfg.drain_timeout)
+    flushed = proxy.flush_all()
+    proxy.log(dir="shutdown", signal=stop_signal["name"],
+              drained_inflight=remaining, sessions_flushed=flushed,
+              uptime_secs=round(time.time() - proxy.started, 1))
+    if remaining:
+        print(f"shutdown: {remaining} request(s) still in flight after "
+              f"{cfg.drain_timeout}s drain window", file=sys_err, flush=True)
+    proxy.hub.archive.close()
 
 
 if __name__ == "__main__":

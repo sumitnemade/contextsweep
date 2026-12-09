@@ -79,17 +79,54 @@ for the full matrix):
 | `CS_ALLOW_CROSS_SESSION_RECALL` | true | G1 recall fallback toggle |
 | `CS_RECALL_HINT` | true | append a one-line stub-recall note to the system when evictions happened |
 | `CS_IDLE_FLUSH_SECS` | 900 | G2: flush a session's last messages after this much quiet (0 = off) |
+| `CS_KEEPER_TTL` | 1800 | drop per-session keepers idle this long (bounded memory; archive rows persist; 0 = never evict) |
+| `CS_CONFIG_FILE` | — | JSON file keyed by env-var names (`{"CS_MAX_BODY_MB": 16, "CS_PROXY_TOKEN": "..."}`); unknown `CS_*` keys are refused at startup; env vars win over the file |
+| `CS_RETENTION_DAYS` | 0 (off) | purge archive rows/events older than this many days at startup (pin-protected) |
+| `CS_TLS_CERT` / `CS_TLS_KEY` | — | serve https directly on the listener (PEM paths); both must be set together |
+
+Health endpoints: `GET /healthz` = liveness (process up, always open),
+`GET /readyz` = readiness (archive reachable+writable, upstream configured;
+503 with `{"ready": false, ...}` when not) — both open for orchestrator
+probes; `/health` (full stats) and `/metrics` require `CS_PROXY_TOKEN` when
+one is set.
+
+Error taxonomy: generic error bodies carry a stable `code` alongside
+`message`/`type` — `cs_auth_required`, `cs_bad_request`, `cs_body_too_large`,
+`cs_not_found`, `cs_upstream_error`, `cs_internal_error` — so monitoring can
+alert on classes. Native Anthropic/Gemini error shapes keep their
+client-protocol format.
 | `CS_LOG` | — | JSONL request log path (also on stderr) |
+| `CS_PROXY_TOKEN` | — | local access control: when set, every request must carry header `x-cs-token: <token>` (or `Authorization: Bearer <token>`) or it gets `401`; `/healthz` stays open for liveness probes |
+| `CS_ALLOW_UNSAFE_BIND` | false | set `true` to bind a non-loopback host without `CS_PROXY_TOKEN` (startup refuses that combination by default) |
+| `CS_DRAIN_TIMEOUT` | 10 | graceful shutdown: seconds to wait for in-flight requests before flushing sessions and closing the archive |
 | `CS_REQUEST_TIMEOUT` | 600 | upstream/watchdog timeout (s) |
 | `CS_MAX_BODY_MB` | 64 | request body cap |
+
+Metrics: `GET /metrics` serves Prometheus text format (`text/plain;
+version=0.0.4`) — `cs_requests_total{method,route}`, `cs_responses_total{status}`,
+`cs_tokens_before_total`/`cs_tokens_after_total`, `cs_evictions_total{reason}`,
+`cs_auth_failures_total`, `cs_bad_requests_total`, a
+`cs_request_latency_seconds` histogram, and `cs_sessions_active`,
+`cs_archive_items`, `cs_archive_events`, `cs_uptime_seconds` gauges. Requires
+`CS_PROXY_TOKEN` when one is set.
+
+Request correlation: every response carries `X-CS-Request-Id` (`req_<12hex>`);
+proxy JSON logs include the same `rid`, and archive events append `[req:...]`
+to their detail — trace an incident from access log to archive event.
+
+Deploying in Docker: `docker build -t contextsweep-proxy .` produces a
+non-root, `/data`-volume image with a `/healthz` HEALTHCHECK; the repository
+`docker-compose.yml` is the reference setup (upstream key + proxy token via
+`.env`, persistent archive volume).
 
 Session routing per request: `X-CS-Session` header > `?session=` query >
 `CS_SESSION` env > `"proxy"`.
 
 Endpoints: `POST /v1/chat/completions` (OpenAI protocol, streaming
 passthrough), `POST /v1/messages` (Anthropic protocol, generic backend),
-`GET /v1/models`, `GET /health`. Responses carry
-`X-Contextsweep-Session` and
+`GET /v1/models`, `GET /health` (requires `CS_PROXY_TOKEN` when set),
+`GET /healthz` (liveness, always open), `GET /metrics` (Prometheus). Responses carry
+`X-CS-Request-Id` and
 `X-Contextsweep-Managed: <n>ev <reason=count ...> <before>-><after>tok`
 (e.g. `3ev superseded=2 stale=1 950->210tok`) headers for easy
 observability.

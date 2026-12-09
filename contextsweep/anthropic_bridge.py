@@ -340,10 +340,22 @@ def _stop_reason_of(finish: Optional[str]) -> str:
 
 def completion_to_anthropic(merged: Dict[str, Any],
                             input_tokens: int) -> Dict[str, Any]:
-    """Merged OpenAI completion -> full Anthropic message object."""
-    msg0 = (merged.get("choices") or [{}])[0].get("message") or {}
-    usage = merged.get("usage") or {}
-    blocks = _final_blocks(msg0.get("content"), msg0.get("tool_calls") or [])
+    """Merged OpenAI completion -> full Anthropic message object.
+
+    Defensive against hostile shapes (fuzz harness P1-G6): ``choices`` /
+    ``usage`` / ``tool_calls`` must be the right container type, not just
+    truthy — ``{"usage": True}`` used to raise AttributeError here."""
+    choices = merged.get("choices")
+    ch0 = (choices[0]
+           if isinstance(choices, list) and choices
+           and isinstance(choices[0], dict) else {})
+    msg0 = ch0.get("message")
+    msg0 = msg0 if isinstance(msg0, dict) else {}
+    usage = merged.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    tool_calls = msg0.get("tool_calls")
+    tool_calls = tool_calls if isinstance(tool_calls, list) else []
+    blocks = _final_blocks(msg0.get("content"), tool_calls)
     out_tokens = usage.get("completion_tokens") or estimate_tokens(
         "\n".join(json.dumps(b, default=str) for b in blocks))
     return {
@@ -351,8 +363,7 @@ def completion_to_anthropic(merged: Dict[str, Any],
         "type": "message", "role": "assistant",
         "model": merged.get("model") or "glm",
         "content": blocks,
-        "stop_reason": _stop_reason_of((merged.get("choices") or [{}])[0]
-                                       .get("finish_reason")),
+        "stop_reason": _stop_reason_of(ch0.get("finish_reason")),
         "stop_sequence": None,
         "usage": {"input_tokens": input_tokens, "output_tokens": out_tokens},
     }

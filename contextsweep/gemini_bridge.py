@@ -77,7 +77,11 @@ def gemini_to_openai(body: Dict[str, Any], system_text: str,
     the one-shot converter for zai/openai upstreams)."""
     out: Dict[str, Any] = {"model": body.get("model") or body.get("modelVersion")
                            or "gemini"}
-    gen = body.get("generationConfig") or {}
+    # defensive against hostile shapes (fuzz harness P1-G6): truthy-but-wrong
+    # types ({"generationConfig": True}) used to raise AttributeError here
+    gen = body.get("generationConfig")
+    if not isinstance(gen, dict):
+        gen = {}
     if gen.get("maxOutputTokens"):
         out["max_tokens"] = gen["maxOutputTokens"]
     for gk, ok in (("temperature", "temperature"), ("topP", "top_p")):
@@ -87,17 +91,21 @@ def gemini_to_openai(body: Dict[str, Any], system_text: str,
         out["stop"] = gen["stopSequences"]
 
     decls: List[Dict[str, Any]] = []
-    for t in body.get("tools") or []:
-        if isinstance(t, dict) and t.get("functionDeclarations"):
-            decls.extend(t["functionDeclarations"])
+    tools = body.get("tools")
+    for t in (tools if isinstance(tools, list) else []):
+        if isinstance(t, dict) and isinstance(t.get("functionDeclarations"), list):
+            decls.extend(d for d in t["functionDeclarations"]
+                         if isinstance(d, dict))
     if decls:
         out["tools"] = [{
             "type": "function",
             "function": {"name": d.get("name", ""),
                          "description": d.get("description") or "",
                          "parameters": _clean_schema(d.get("parameters"))},
-        } for d in decls if d.get("name")]
-    cfg = ((body.get("toolConfig") or {}).get("functionCallingConfig") or {})
+        } for d in decls if isinstance(d, dict) and d.get("name")]
+    tc = body.get("toolConfig")
+    fcc = tc.get("functionCallingConfig") if isinstance(tc, dict) else None
+    cfg = fcc if isinstance(fcc, dict) else {}
     mode = cfg.get("mode")
     allowed = cfg.get("allowedFunctionNames") or []
     if mode == "ANY" and len(allowed) == 1:
@@ -111,6 +119,9 @@ def gemini_to_openai(body: Dict[str, Any], system_text: str,
     if system_text.strip():
         msgs.append({"role": "system", "content": system_text})
 
+    # hostile payloads (fuzz harness P1-G6): contents must be a list of dicts
+    contents = [c for c in contents if isinstance(c, dict)] \
+        if isinstance(contents, list) else []
     call_of_name: Dict[str, str] = {}
     counter = 0
     for c in contents:
@@ -256,24 +267,37 @@ def completion_to_gemini(merged: Dict[str, Any]) -> Dict[str, Any]:
 
 def gemini_to_merged(obj: Dict[str, Any]) -> Dict[str, Any]:
     """Full (or best-effort partial) generateContent response -> merged OpenAI
-    completion, so the generic upstream paths can reuse one accumulator."""
-    cand = (obj.get("candidates") or [{}])[0]
-    content = cand.get("content") or {}
+    completion, so the generic upstream paths can reuse one accumulator.
+
+    Defensive against hostile shapes (fuzz harness P1-G6): nested containers
+    must be the right type, not just truthy."""
+    cands = obj.get("candidates")
+    cand = (cands[0] if isinstance(cands, list) and cands
+            and isinstance(cands[0], dict) else {})
+    content = cand.get("content")
+    content = content if isinstance(content, dict) else {}
     text_parts: List[str] = []
     calls: List[Dict[str, Any]] = []
-    for p in content.get("parts") or []:
+    parts = content.get("parts")
+    for p in (parts if isinstance(parts, list) else []):
+        if not isinstance(p, dict):
+            continue
         if p.get("text"):
             text_parts.append(p["text"])
         elif p.get("functionCall"):
             fc = p["functionCall"]
+            fc = fc if isinstance(fc, dict) else {}
+            args = fc.get("args")
             calls.append({"id": f"call_{len(calls)}", "type": "function",
                           "function": {"name": fc.get("name", ""),
                                        "arguments": json.dumps(
-                                           fc.get("args") or {}, default=str)}})
+                                           args if isinstance(args, dict) else {},
+                                           default=str)}})
     fr = cand.get("finishReason")
     finish = {"STOP": "stop", "MAX_TOKENS": "length",
               "SAFETY": "content_filter"}.get(fr or "STOP", "stop")
-    usage = obj.get("usageMetadata") or {}
+    usage = obj.get("usageMetadata")
+    usage = usage if isinstance(usage, dict) else {}
     return {"id": obj.get("responseId") or obj.get("id") or "cs-gemini",
             "object": "chat.completion", "model": obj.get("modelVersion") or "gemini",
             "choices": [{"index": 0, "finish_reason": finish,

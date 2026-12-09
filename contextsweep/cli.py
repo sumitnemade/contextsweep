@@ -7,6 +7,7 @@ Commands:
   show     print the full original content of an archived item
   search   BM25 search over the archive (current/superseded flags; --all = project scope)
   purge    delete archive rows and events older than N days
+  backup   consistent snapshot of the archive (SQLite online backup API)
   pin      mark an item as never-evict
   unpin    remove the pin
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from typing import List, Optional
 
 from .archive import Archive
@@ -87,6 +89,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--dry-run", action="store_true", dest="dry_run",
                    help="report what would be deleted without deleting")
 
+    p = sub.add_parser("backup",
+                       help="consistent snapshot of the archive (SQLite online backup API)")
+    p.add_argument("dest", nargs="?", default=None,
+                   help="backup file path (default: <db>-backup-<timestamp>.db)")
+    p.add_argument("--db", default="contextsweep.db")
+
+    p = sub.add_parser("export",
+                       help="export the whole archive as NDJSON (items, events, sessions, pins)")
+    p.add_argument("--db", default="contextsweep.db")
+    p.add_argument("--out", default=None,
+                   help="write NDJSON here instead of stdout")
+    p.add_argument("--since", default=None,
+                   help="only rows created at/after this ISO-8601 timestamp")
+
     p = sub.add_parser("pin", help="mark an item as never-evict")
     p.add_argument("aid")
     p.add_argument("--db", default="contextsweep.db")
@@ -139,6 +155,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         else:
             print(text)
+        return 0
+
+    if args.cmd == "backup":
+        arch = Archive(args.db)
+        dest = args.dest or f"{args.db}-backup-{time.strftime('%Y%m%d-%H%M%S')}.db"
+        res = arch.backup(dest)
+        arch.log_event(None, "backup", detail=f"dest={dest}")
+        print(f"backed up {res['items']} items / {res['events']} events "
+              f"-> {dest}")
+        return 0
+
+    if args.cmd == "export":
+        arch = Archive(args.db)
+        fh = open(args.out, "w", encoding="utf-8") if args.out else None
+        n = 0
+        try:
+            for line in arch.iter_export(since_iso=args.since):
+                if fh:
+                    fh.write(line + "\n")
+                else:
+                    print(line)
+                n += 1
+        finally:
+            if fh:
+                fh.close()
+        where = args.out or "stdout"
+        print(f"exported {n} records -> {where}", file=sys.stderr)
         return 0
 
     if args.cmd == "purge":

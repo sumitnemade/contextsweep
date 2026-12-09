@@ -241,6 +241,26 @@ you set a base URL (codex, opencode, aider, your own SDK code).
 **What does it cost to run?** Nothing — stdlib only, no API keys of its own,
 no cloud service. The archive is one SQLite file.
 
+## Operations (enterprise hardening, v0.8.0)
+
+Running this where someone besides you has to trust it:
+
+| concern | what to use |
+|---|---|
+| local access control | `CS_PROXY_TOKEN` — every route (except `/healthz`, `/readyz`) requires header `x-cs-token: <token>`; constant-time compare, 401 otherwise |
+| network exposure | non-loopback binds without a token are **refused** at startup (`CS_ALLOW_UNSAFE_BIND=1` to override knowingly); optional direct TLS via `CS_TLS_CERT`/`CS_TLS_KEY` |
+| dashboards | `GET /metrics` — Prometheus format: token savings, evictions by reason, upstream errors, latency histogram |
+| incident tracing | every response carries `X-CS-Request-Id`; the same `rid` lands in JSON logs and archive events (`[req:...]`) |
+| container | `docker build -t contextsweep-proxy .` (non-root, `/data` volume, `/healthz` HEALTHCHECK) — see `docker-compose.yml` |
+| config as code | `CS_CONFIG_FILE` (JSON keyed by env names); unknown keys are refused at startup — typos configure nothing silently |
+| shutdown | SIGTERM drains in-flight requests, flushes every session, closes the archive — `docker stop` loses nothing |
+| backups | `contextsweep backup [dest]` — consistent snapshot via SQLite's online backup API, safe while the proxy writes |
+| SIEM / legal hold | `contextsweep export [--since ISO]` — whole archive as NDJSON |
+| retention | `CS_RETENTION_DAYS=90` purges older rows at startup, pin-protected |
+| supply chain | zero runtime dependencies; CycloneDX SBOM attached to each release; Semgrep + bandit + pip-audit in CI |
+
+Full details: [PROXY.md](https://github.com/sumitnemade/contextsweep/blob/main/PROXY.md).
+
 ## Docs & deep dives
 
 | doc | what's inside |

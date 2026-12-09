@@ -222,6 +222,9 @@ jobs:
       - name: Twine metadata check
         run: twine check dist/*
 
+      - name: Generate SBOM (CycloneDX, zero-dep by design)
+        run: python scripts/make_sbom.py
+
       - name: Assert wheel contents
         run: |
           python - <<'PY'
@@ -360,6 +363,7 @@ jobs:
           files: |
             dist/*.whl
             dist/*.tar.gz
+            dist/sbom.cdx.json
           body_path: ${{ runner.temp }}/notes.md
           fail_on_unmatched_files: true
           generate_release_notes: true

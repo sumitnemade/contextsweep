@@ -1,0 +1,14 @@
+# keep the image minimal and out of the build context
+.git
+.github
+tests
+examples
+scripts
+*.md
+!README.md
+__pycache__
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache

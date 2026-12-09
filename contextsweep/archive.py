@@ -3,15 +3,33 @@
 Everything the manager removes from the window lands here — nothing is ever
 lost, only demoted. Composite primary key ``(session, aid)`` keeps sessions
 isolated in one database file.
+
+Thread-safety (enterprise G3): one Archive shares its connection across
+threads (check_same_thread=False) so all sessions can use one file. CPython's
+sqlite3 statement cache is NOT thread-safe even though SQLite itself is —
+concurrent identical SQL on one connection raises InterfaceError — so every
+public method is serialized through ``_conn_lock``. Statements are
+sub-millisecond; this costs nothing real and makes the guarantee explicit.
 """
 from __future__ import annotations
 
+import contextvars
+import functools
 import json
+import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
 from .types import Item
+
+# Request correlation (enterprise G2): the proxy sets this per HTTP request;
+# log_event appends it to the event detail so an incident can be traced from
+# an access log line to an archive event and back. Lives here (leaf module)
+# to avoid a circular import with proxy.py.
+request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "cs_request_id", default="")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -62,6 +80,17 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _serialized(fn):
+    """Serialize one Archive call through the shared-connection lock."""
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._conn_lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Archive:
     """Durable store behind the manager. Path ``:memory:`` works for tests."""
 
@@ -70,10 +99,17 @@ class Archive:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
+        # enterprise G3/G4: wait instead of failing with SQLITE_BUSY when a
+        # CLI (backup/export) touches the same file while the proxy writes;
+        # NORMAL sync pairs with WAL for fast, crash-safe commits
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
         self.conn.commit()
+        self._conn_lock = threading.RLock()
 
     # ------------------------------------------------------------------ items
+    @_serialized
     def put_item(self, session: str, item: Item) -> None:
         self.conn.execute(
             """INSERT OR REPLACE INTO items
@@ -89,25 +125,27 @@ class Archive:
         )
         self.conn.commit()
 
+    @_serialized
     def get(self, session: str, aid: str) -> Optional[sqlite3.Row]:
         cur = self.conn.execute(
             "SELECT * FROM items WHERE session=? AND aid=?", (session, aid)
         )
         return cur.fetchone()
 
+    @_serialized
     def set_pinned(self, session: str, aid: str, pinned: bool) -> None:
         """Update the display flag on an archived item row (no-op if absent).
 
         The source of truth for pinning is the ``pins`` table — see
         :meth:`add_pin` / :meth:`remove_pin` — which works even for aids that
-        have never been archived.
-        """
+        have never been archived."""
         self.conn.execute(
             "UPDATE items SET pinned=? WHERE session=? AND aid=?",
             (1 if pinned else 0, session, aid),
         )
         self.conn.commit()
 
+    @_serialized
     def add_pin(self, session: str, aid: str) -> None:
         self.conn.execute(
             "INSERT OR IGNORE INTO pins (session, aid, created_at) VALUES (?,?,?)",
@@ -115,12 +153,14 @@ class Archive:
         )
         self.conn.commit()
 
+    @_serialized
     def remove_pin(self, session: str, aid: str) -> None:
         self.conn.execute(
             "DELETE FROM pins WHERE session=? AND aid=?", (session, aid)
         )
         self.conn.commit()
 
+    @_serialized
     def mark_evicted(self, session: str, aid: str, score: float,
                      tokens_before: int, tokens_after: int) -> None:
         self.conn.execute(
@@ -129,6 +169,7 @@ class Archive:
         )
         self.conn.commit()
 
+    @_serialized
     def mark_recalled(self, session: str, aid: str) -> None:
         self.conn.execute(
             "UPDATE items SET recalled_at=? WHERE session=? AND aid=?",
@@ -136,6 +177,7 @@ class Archive:
         )
         self.conn.commit()
 
+    @_serialized
     def evicted_aids(self, session: str) -> Set[str]:
         cur = self.conn.execute(
             "SELECT aid FROM items WHERE session=? AND evicted_at IS NOT NULL",
@@ -143,22 +185,26 @@ class Archive:
         )
         return {r["aid"] for r in cur.fetchall()}
 
+    @_serialized
     def pinned_aids(self, session: str) -> Set[str]:
         """All pinned aids for a session (``pins`` table is the source of truth)."""
         cur = self.conn.execute("SELECT aid FROM pins WHERE session=?", (session,))
         return {r["aid"] for r in cur.fetchall()}
 
+    @_serialized
     def list_items(self, session: str) -> List[sqlite3.Row]:
         cur = self.conn.execute(
             "SELECT rowid AS rid, * FROM items WHERE session=? ORDER BY turn", (session,)
         )
         return cur.fetchall()
 
+    @_serialized
     def list_items_all(self) -> List[sqlite3.Row]:
         """Every archived row in the database, all sessions (G1 project search)."""
         cur = self.conn.execute("SELECT rowid AS rid, * FROM items ORDER BY rowid")
         return cur.fetchall()
 
+    @_serialized
     def get_any(self, aid: str) -> Optional[sqlite3.Row]:
         """Cross-session lookup by aid within the same database (G1 fallback)."""
         cur = self.conn.execute(
@@ -167,6 +213,7 @@ class Archive:
         )
         return cur.fetchone()
 
+    @_serialized
     def get_by_content(self, session: str, content: str) -> Optional[sqlite3.Row]:
         """Exact-content lookup used for dedup (G5): identical text re-sent at
         a shifted turn must reuse the existing row instead of duplicating it."""
@@ -177,6 +224,7 @@ class Archive:
         return cur.fetchone()
 
     # --------------------------------------------------------------- sessions
+    @_serialized
     def upsert_session(self, session: str, task: str, policy_json: str) -> None:
         self.conn.execute(
             """INSERT INTO sessions (session, task, policy, created_at, updated_at)
@@ -187,6 +235,7 @@ class Archive:
         )
         self.conn.commit()
 
+    @_serialized
     def get_session(self, session: str) -> Optional[sqlite3.Row]:
         cur = self.conn.execute(
             "SELECT * FROM sessions WHERE session=?", (session,)
@@ -194,11 +243,15 @@ class Archive:
         return cur.fetchone()
 
     # ----------------------------------------------------------------- events
-    def log_event(self, session: str, type_: str, aid: Optional[str] = None,
+    @_serialized
+    def log_event(self, session: Optional[str], type_: str, aid: Optional[str] = None,
                   tokens_before: Optional[int] = None,
                   tokens_after: Optional[int] = None,
                   score: Optional[float] = None,
                   detail: Optional[str] = None) -> None:
+        rid = request_id_var.get()
+        if rid:  # correlate the event to the HTTP request that caused it
+            detail = f"{detail} [req:{rid}]" if detail else f"[req:{rid}]"
         self.conn.execute(
             """INSERT INTO events (ts, session, type, aid, tokens_before,
                                    tokens_after, score, detail)
@@ -207,6 +260,7 @@ class Archive:
         )
         self.conn.commit()
 
+    @_serialized
     def recent_events(self, session: str, limit: int = 20) -> List[sqlite3.Row]:
         cur = self.conn.execute(
             "SELECT * FROM events WHERE session=? ORDER BY id DESC LIMIT ?",
@@ -214,6 +268,7 @@ class Archive:
         )
         return cur.fetchall()
 
+    @_serialized
     def stats(self, session: str) -> Dict[str, Any]:
         row = self.conn.execute(
             """SELECT COUNT(*) AS items,
@@ -236,6 +291,84 @@ class Archive:
             "events": counts,
         }
 
+    @_serialized
+    def count_items(self) -> int:
+        """Whole-archive item count (metrics gauge, cheap aggregate)."""
+        return int(self.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0])
+
+    @_serialized
+    def count_events(self) -> int:
+        """Whole-archive event count (metrics gauge, cheap aggregate)."""
+        return int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+
+    # ----------------------------------------------------------------- export
+    @_serialized
+    def iter_export(self, since_iso: Optional[str] = None):
+        """Whole-archive export as NDJSON lines (enterprise G4/SIEM/legal hold).
+
+        Yields one JSON object per line with ``record`` in {item, event,
+        session, pin} — ``record`` rather than ``kind`` because the items
+        table itself has a ``kind`` column (text/tool_use/tool_result) that
+        must survive unchanged. ``since_iso`` (inclusive) filters items by
+        created_at and events by ts. Streams row-by-row so huge archives do
+        not need to fit in memory. Includes content — the export IS the
+        data, so treat the destination as sensitive."""
+        for r in self.conn.execute(
+                "SELECT * FROM items WHERE created_at >= ? ORDER BY rowid"
+                if since_iso else
+                "SELECT * FROM items ORDER BY rowid",
+                (since_iso,) if since_iso else ()):
+            yield json.dumps({"record": "item", **{k: r[k] for k in r.keys()}})
+        for r in self.conn.execute(
+                "SELECT * FROM events WHERE ts >= ? ORDER BY id"
+                if since_iso else
+                "SELECT * FROM events ORDER BY id",
+                (since_iso,) if since_iso else ()):
+            yield json.dumps({"record": "event", **{k: r[k] for k in r.keys()}})
+        for r in self.conn.execute("SELECT * FROM sessions ORDER BY session"):
+            yield json.dumps({"record": "session", **{k: r[k] for k in r.keys()}})
+        for r in self.conn.execute("SELECT * FROM pins ORDER BY session, aid"):
+            yield json.dumps({"record": "pin", **{k: r[k] for k in r.keys()}})
+
+    # ----------------------------------------------------------------- GC
+    @_serialized
+    def purge_all(self, before_iso: str, dry_run: bool = False) -> Dict[str, Any]:
+        """Retention across every session (enterprise G4: retention as code).
+
+        Calls :meth:`purge` per session with pin protection on; sessions are
+        harvested from both items and events (events can outlive items)."""
+        sessions = [r["session"] for r in self.conn.execute(
+            "SELECT DISTINCT session FROM "
+            "(SELECT session FROM items UNION SELECT session FROM events) "
+            "WHERE session IS NOT NULL")]
+        total = {"items": 0, "events": 0, "kept_pinned": 0,
+                 "sessions": len(sessions), "dry_run": dry_run}
+        for s in sessions:
+            res = self.purge(s, before_iso, keep_pinned=True, dry_run=dry_run)
+            total["items"] += res["items"]
+            total["events"] += res["events"]
+            total["kept_pinned"] += res["kept_pinned"]
+        return total
+
+    @_serialized
+    def backup(self, dest_path: str) -> Dict[str, Any]:
+        """Consistent snapshot into ``dest_path`` via SQLite's online backup
+        API (enterprise G4: no more live-file copies that tear on WAL).
+
+        Safe to run while a proxy is writing: the backup operates on its own
+        destination connection and reads a consistent committed snapshot. An
+        existing destination file is overwritten page-by-page. Python >= 3.7
+        only — fine, the package requires >= 3.10."""
+        dest_path = os.path.abspath(dest_path)
+        dest = sqlite3.connect(dest_path)
+        try:
+            self.conn.backup(dest)
+        finally:
+            dest.close()
+        return {"source": os.path.abspath(self.path), "dest": dest_path,
+                "items": self.count_items(), "events": self.count_events()}
+
+    @_serialized
     def purge(self, session: str, before_iso: str, keep_pinned: bool = True,
               dry_run: bool = False) -> Dict[str, Any]:
         """Delete rows (and events) older than ``before_iso`` (G5 GC).
@@ -264,5 +397,6 @@ class Archive:
             self.conn.commit()
         return counts
 
+    @_serialized
     def close(self) -> None:
         self.conn.close()

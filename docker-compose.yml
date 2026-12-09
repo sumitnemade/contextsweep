@@ -1,0 +1,28 @@
+# Example deployment: contextsweep proxy in front of any OpenAI-compatible
+# gateway. Copy to .env (next to this file) first:
+#   CS_UPSTREAM_API_KEY=sk-...
+#   CS_PROXY_TOKEN=$(openssl rand -hex 24)
+# Clients then point at http://localhost:8787/v1 and send header
+#   x-cs-token: <CS_PROXY_TOKEN>
+services:
+  contextsweep:
+    build: .
+    image: contextsweep-proxy:latest
+    ports:
+      - "8787:8787"
+    environment:
+      CS_UPSTREAM_BACKEND: generic
+      CS_UPSTREAM: https://api.openai.com/v1
+      CS_UPSTREAM_API_KEY: ${CS_UPSTREAM_API_KEY:?set CS_UPSTREAM_API_KEY in .env}
+      CS_PROXY_TOKEN: ${CS_PROXY_TOKEN:?generate one: openssl rand -hex 24}
+      # optional policy tuning, e.g.:
+      # CS_MAX_CONTEXT_TOKENS: "80000"
+      # CS_IDLE_FLUSH_SECS: "600"
+    volumes:
+      - cs-data:/data
+    restart: unless-stopped
+    # CS_PROXY_TOKEN also gates /health (stats) and /metrics; /healthz stays
+    # open for the built-in healthcheck.
+
+volumes:
+  cs-data:
